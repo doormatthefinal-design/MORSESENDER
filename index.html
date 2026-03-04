@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>PH-MESH CIVILIAN HUB</title>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <script src="https://cdn.pubnub.com/sdk/javascript/pubnub.7.2.2.min.js"></script>
+    <style>
+        :root { --neon: #00ff41; --bg: #050505; }
+        body { background: var(--bg); color: var(--neon); font-family: 'JetBrains Mono', monospace; margin: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; overflow: hidden; }
+        .station { width: 95%; max-width: 600px; border: 2px solid var(--neon); padding: 20px; border-radius: 15px; background: #0a0a0a; box-shadow: 0 0 30px rgba(0,255,65,0.2); }
+        #lcd { background: #000; height: 150px; border: 1px solid #222; margin: 15px 0; padding: 15px; font-size: 2.2rem; color: #fff; overflow-y: auto; border-left: 5px solid var(--neon); text-shadow: 0 0 10px var(--neon); }
+        .keyer { width: 100%; height: 200px; background: #1a1a1a; border: 4px outset #333; color: var(--neon); font-size: 1.8rem; font-weight: bold; cursor: pointer; border-radius: 12px; -webkit-tap-highlight-color: transparent; user-select: none; }
+        .keyer:active { background: #002200; border-style: inset; transform: scale(0.98); }
+        .stats { display: flex; justify-content: space-between; font-size: 0.7rem; color: #444; text-transform: uppercase; }
+        .overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: #000; z-index: 999; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+        .start-btn { background: var(--neon); color: #000; border: none; padding: 25px 50px; font-size: 1.8rem; font-weight: bold; border-radius: 10px; cursor: pointer; }
+    </style>
+</head>
+<body>
+
+    <div id="overlay" class="overlay">
+        <h1 style="color:var(--neon)">PH-MESH OPEN BAND</h1>
+        <button class="start-btn" onclick="engage()">POWER ON</button>
+        <p style="color:#333; margin-top:15px;">AUTO-CONNECTING TO ALL USERS...</p>
+    </div>
+
+    <div class="station">
+        <div class="stats">
+            <span>NETWORK: <b id="net-stat">SCANNING</b></span>
+            <span>NODES: <b id="peer-count">0</b></span>
+        </div>
+
+        <div id="lcd">INITIALIZING...</div>
+
+        <button id="keyer" class="keyer">HOLD TO TRANSMIT</button>
+        
+        <div class="stats" style="margin-top:10px;">
+            <span id="morse-visual"></span>
+            <span id="my-id">ID: ----</span>
+        </div>
+    </div>
+
+<script>
+    const MORSE = { '.-':'A','-...':'B','-.-.':'C','-..':'D','.':'E','..-.':'F','--.':'G','....':'H','..':'I','.---':'J','-.-':'K','.-..':'L','--':'M','-.':'N','---':'O','.--.':'P','--.-':'Q','.-.':'R','...':'S','-':'T','..-':'U','...-':'V','.--':'W','-..-':'X','-.--':'Y','--..':'Z','-----':'0','.----':'1','..---':'2','...--':'3','....-':'4','.....':'5','/':' ' };
+
+    const ROOM = "PH_GLOBAL_OPEN_MESH_01"; 
+    const myId = 'PH-' + Math.floor(Math.random() * 999999);
+    let peer, connections = [], audioCtx, osc, gain;
+    let startT, buffer = "", timer;
+
+    // --- AUTO DISCOVERY VIA PUBLIC RELAY ---
+    const pubnub = new PubNub({
+        publishKey: "pub-c-4b360f1c-76e3-4f9d-8d2a-464879203975", 
+        subscribeKey: "sub-c-17988358-868d-11e5-89f4-0619f8945a4f",
+        uuid: myId
+    });
+
+    async function engage() {
+        document.getElementById('overlay').style.display = 'none';
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        
+        peer = new Peer(myId);
+        
+        peer.on('open', (id) => {
+            document.getElementById('my-id').innerText = "ID: " + id.split('-')[1];
+            document.getElementById('lcd').innerText = "READY TO RECEIVE";
+            
+            pubnub.subscribe({ channels: [ROOM] });
+            pubnub.addListener({
+                message: (m) => {
+                    // When a new person joins, connect to them
+                    if (m.message.id !== myId && !connections.find(c => c.peer === m.message.id)) {
+                        const conn = peer.connect(m.message.id);
+                        setup(conn);
+                    }
+                }
+            });
+
+            // Tell everyone you are online every 4 seconds
+            setInterval(() => pubnub.publish({ channel: ROOM, message: { id: myId } }), 4000);
+        });
+
+        peer.on('connection', (conn) => setup(conn));
+    }
+
+    function setup(conn) {
+        if (!connections.find(c => c.peer === conn.peer)) {
+            connections.push(conn);
+            document.getElementById('peer-count').innerText = connections.length;
+            document.getElementById('net-stat').innerText = "LIVE";
+        }
+        conn.on('data', (data) => {
+            if (data.type === 'DN') { play(); } 
+            else { stop(); decode(data.dur); }
+        });
+    }
+
+    // --- TRANSMIT ---
+    const key = document.getElementById('keyer');
+    key.onmousedown = (e) => { e.preventDefault(); tx('DN'); };
+    key.onmouseup = (e) => { e.preventDefault(); tx('UP'); };
+    key.ontouchstart = (e) => { e.preventDefault(); tx('DN'); };
+    key.ontouchend = (e) => { e.preventDefault(); tx('UP'); };
+
+    function tx(type) {
+        if (!audioCtx) return;
+        if (type === 'DN') {
+            play(); startT = Date.now();
+            connections.forEach(c => c.send({type: 'DN'}));
+        } else {
+            stop(); let d = Date.now() - startT;
+            connections.forEach(c => c.send({type: 'UP', dur: d}));
+            decode(d);
+        }
+    }
+
+    // --- AUDIO & DECODER ---
+    function play() {
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        osc = audioCtx.createOscillator();
+        gain = audioCtx.createGain();
+        osc.frequency.value = 750;
+        gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+        osc.connect(gain); gain.connect(audioCtx.destination);
+        osc.start();
+    }
+    function stop() { if(osc) { osc.stop(); osc = null; } }
+
+    function decode(dur) {
+        buffer += (dur > 180) ? "-" : ".";
+        document.getElementById('morse-visual').innerText = buffer;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+            const char = MORSE[buffer] || "";
+            const lcd = document.getElementById('lcd');
+            if (lcd.innerText.includes("READY")) lcd.innerText = "";
+            lcd.innerText += char;
+            buffer = ""; document.getElementById('morse-visual').innerText = "";
+            lcd.scrollTop = lcd.scrollHeight;
+        }, 800);
+    }
+</script>
+</body>
+</html>
